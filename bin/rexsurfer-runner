@@ -1,0 +1,1203 @@
+#!/usr/bin/env python3
+"""Rail Runner: a three-lane runner for a terminal pane. It plays itself.
+
+Keys: left/right or a/d or h/l change lanes, up/w/k/space jumps, down/s/j
+rolls, p pauses, q quits. After a few seconds without a key, the autopilot
+takes over again.
+
+  rexsurfer-runner               play in the terminal
+  rexsurfer-runner --selftest 60 run the autopilot for 60 game seconds
+                                 without drawing, and fail on a crash
+"""
+
+import argparse
+import base64
+import curses
+import fcntl
+import locale
+import math
+import os
+import random
+import re
+import select
+import signal
+import struct
+import sys
+import termios
+import time
+import tty
+import zlib
+
+NEAR = 1.0  # depth of the player
+FAR = 46.0  # depth where rows appear
+LANES = 3
+LANE_SPEED = 9.0  # lanes per second
+JUMP_T = 0.65  # seconds in the air
+JUMP_PEAK = 1.6
+ROLL_T = 0.6
+BARRIER_H = 0.7
+TRAIN_H = 2.6
+OVERHEAD_LOW = 0.9
+OVERHEAD_HIGH = 1.7
+MANUAL_HOLD = 4.0  # seconds a key keeps the autopilot off
+START_SPEED = 11.0
+MAX_SPEED = 20.0
+ACCEL = 0.12
+
+
+class Obj:
+    __slots__ = ("kind", "lane", "z", "length", "taken", "style")
+
+    def __init__(self, kind, lane, z, length=0.0, style=0):
+        self.kind = kind
+        self.lane = lane
+        self.z = z
+        self.length = length
+        self.taken = False
+        self.style = style
+
+
+class Game:
+    def __init__(self, rng):
+        self.rng = rng
+        self.reset(full=True)
+
+    def reset(self, full=False):
+        self.objs = []
+        self.lane = 1
+        self.px = 1.0
+        self.jump_t = -1.0
+        self.roll_t = -1.0
+        self.scroll = 0.0
+        self.speed = START_SPEED
+        self.score = 0.0
+        self.coins = 0
+        self.crash_t = -1.0
+        self.safe = 1
+        self.spawn_z = 18.0
+        if full:
+            self.best = 0
+            self.crashes = 0
+            self.clock = 0.0
+            self.manual_until = -1.0
+
+    # -- state ------------------------------------------------------------
+
+    @property
+    def y(self):
+        if self.jump_t < 0:
+            return 0.0
+        s = self.jump_t / JUMP_T
+        return 4.0 * JUMP_PEAK * s * (1.0 - s)
+
+    @property
+    def rolling(self):
+        return self.roll_t >= 0
+
+    @property
+    def crashed(self):
+        return self.crash_t >= 0
+
+    @property
+    def autopilot(self):
+        return self.clock >= self.manual_until
+
+    # -- input ------------------------------------------------------------
+
+    def move(self, d):
+        self.lane = max(0, min(LANES - 1, self.lane + d))
+
+    def jump(self):
+        if self.jump_t < 0:
+            self.jump_t = 0.0
+            self.roll_t = -1.0
+
+    def roll(self):
+        if self.roll_t < 0:
+            self.roll_t = 0.0
+            self.jump_t = -1.0
+
+    def manual(self):
+        self.manual_until = self.clock + MANUAL_HOLD
+
+    # -- world ------------------------------------------------------------
+
+    def gap(self):
+        # Rows come at least 0.9 s apart, so a jump or a roll ends before the
+        # next row needs one.
+        return max(10.0, self.speed * 0.9)
+
+    def spawn_row(self, z):
+        rng = self.rng
+        prev = self.safe
+        self.safe = max(0, min(LANES - 1, prev + rng.choice((-1, 0, 0, 1))))
+        gap = self.gap()
+        # A train in the lane the player must cross could block the way from
+        # one safe lane to the next, so the lanes between them stay clear of
+        # trains.
+        keep = set(range(min(prev, self.safe), max(prev, self.safe) + 1))
+        for lane in range(LANES):
+            r = rng.random()
+            if lane in keep:
+                if lane == self.safe and r < 0.22:
+                    self.objs.append(Obj("barrier", lane, z))
+                elif lane == self.safe and r < 0.38:
+                    self.objs.append(Obj("overhead", lane, z))
+                else:
+                    self.coin_line(lane, z - 2.0, 5)
+            elif r < 0.5:
+                length = rng.uniform(3.0, gap - 4.0)
+                self.objs.append(Obj("train", lane, z, length, rng.randrange(2)))
+            elif r < 0.68:
+                self.objs.append(Obj("barrier", lane, z))
+            elif r < 0.8:
+                self.objs.append(Obj("overhead", lane, z))
+
+    def coin_line(self, lane, z, n):
+        for i in range(n):
+            self.objs.append(Obj("coin", lane, z + i * 1.2))
+
+    def player_lane(self):
+        return int(round(self.px))
+
+    def blocked_at(self, lane):
+        """Distance to the next train in a lane, or 0 if one is beside the
+        player now."""
+        best = 1e9
+        for o in self.objs:
+            if o.kind != "train" or o.lane != lane:
+                continue
+            if o.z + o.length < NEAR - 0.4:
+                continue
+            if o.z <= NEAR + 0.4:
+                return 0.0
+            best = min(best, o.z - NEAR)
+        return best
+
+    def coins_near(self, lane, depth):
+        return sum(
+            1
+            for o in self.objs
+            if o.kind == "coin" and not o.taken and o.lane == lane
+            and NEAR < o.z < NEAR + depth
+        )
+
+    # -- autopilot --------------------------------------------------------
+
+    def think(self):
+        look = self.speed * 0.55 + 2.0
+        cur = self.lane
+        block = [self.blocked_at(l) for l in range(LANES)]
+
+        def reachable(target):
+            step = 1 if target > cur else -1
+            for l in range(cur + step, target, step):
+                if block[l] < 2.5:
+                    return False
+            return True
+
+        if block[cur] < look:
+            best, best_score = cur, block[cur]
+            for l in range(LANES):
+                if l == cur or not reachable(l):
+                    continue
+                score = min(block[l], look * 3) - abs(l - cur) * 0.5
+                score += self.coins_near(l, look) * 0.3
+                if score > best_score:
+                    best, best_score = l, score
+            self.lane = best
+        else:
+            here = self.coins_near(cur, look * 1.5)
+            for l in (cur - 1, cur + 1):
+                if 0 <= l < LANES and block[l] > look * 2:
+                    if self.coins_near(l, look * 1.5) > here + 1:
+                        self.lane = l
+                        break
+
+        # Jump or roll for the nearest obstacle in the lane the player will
+        # be in when it arrives.
+        nearest = None
+        for o in self.objs:
+            if o.kind not in ("barrier", "overhead"):
+                continue
+            d = o.z - NEAR
+            if d <= 0 or (nearest and d >= nearest[0]):
+                continue
+            if o.lane == self.lane_at(d / self.speed):
+                nearest = (d, o)
+        if nearest:
+            d, o = nearest
+            if o.kind == "barrier" and d <= self.speed * JUMP_T * 0.5:
+                self.jump()
+            elif o.kind == "overhead" and d <= self.speed * ROLL_T * 0.5:
+                self.roll()
+
+    def lane_at(self, seconds):
+        """The lane the player is in after some seconds, given the lane it
+        is moving to."""
+        reach = LANE_SPEED * seconds
+        diff = self.lane - self.px
+        px = self.lane if abs(diff) <= reach else self.px + math.copysign(reach, diff)
+        return int(round(px))
+
+    # -- step -------------------------------------------------------------
+
+    def step(self, dt):
+        self.clock += dt
+        if self.crashed:
+            self.crash_t += dt
+            if self.crash_t > 1.6:
+                best, crashes, clock, manual = (
+                    self.best, self.crashes, self.clock, self.manual_until)
+                self.reset()
+                self.best, self.crashes = best, crashes
+                self.clock, self.manual_until = clock, manual
+            return
+
+        self.speed = min(MAX_SPEED, self.speed + ACCEL * dt)
+        dz = self.speed * dt
+        self.scroll = (self.scroll + dz) % 1000.0
+        self.score += dz
+        for o in self.objs:
+            o.z -= dz
+        self.objs = [o for o in self.objs if o.z + o.length > -1.0]
+        self.spawn_z -= dz
+        while self.spawn_z < FAR:
+            self.spawn_z += self.gap()
+            self.spawn_row(self.spawn_z)
+
+        if self.autopilot:
+            self.think()
+
+        # Ease toward the chosen lane.
+        diff = self.lane - self.px
+        stepx = LANE_SPEED * dt
+        self.px = self.lane if abs(diff) <= stepx else self.px + math.copysign(stepx, diff)
+
+        if self.jump_t >= 0:
+            self.jump_t += dt
+            if self.jump_t >= JUMP_T:
+                self.jump_t = -1.0
+        if self.roll_t >= 0:
+            self.roll_t += dt
+            if self.roll_t >= ROLL_T:
+                self.roll_t = -1.0
+
+        self.collide()
+
+    def collide(self):
+        lane = self.player_lane()
+        if abs(self.px - lane) > 0.3:
+            return
+        for o in self.objs:
+            if o.lane != lane:
+                continue
+            front = o.z - NEAR
+            if o.kind == "coin":
+                if not o.taken and -0.4 < front < 0.4 and self.y < 1.2:
+                    o.taken = True
+                    self.coins += 1
+                continue
+            back = front + o.length
+            if not (front < 0.3 and back > -0.3):
+                continue
+            if o.kind == "train":
+                return self.crash()
+            if o.kind == "barrier" and self.y < BARRIER_H:
+                return self.crash()
+            if o.kind == "overhead" and not self.rolling:
+                return self.crash()
+
+    def crash(self):
+        self.crash_t = 0.0
+        self.crashes += 1
+        self.best = max(self.best, int(self.score))
+
+
+# -- drawing --------------------------------------------------------------
+
+PAIRS = {}
+
+
+def init_colors():
+    if not curses.has_colors():
+        return
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+    except curses.error:
+        pass
+    rich = curses.COLORS >= 256
+    spec = {
+        # name: (fg256, bg256, fg8, bg8)
+        "sky": (189, 17, curses.COLOR_WHITE, curses.COLOR_BLUE),
+        "sky2": (189, 18, curses.COLOR_WHITE, curses.COLOR_BLUE),
+        "star": (230, 17, curses.COLOR_WHITE, curses.COLOR_BLUE),
+        "city": (60, 235, curses.COLOR_BLACK, curses.COLOR_BLACK),
+        "window": (222, 235, curses.COLOR_YELLOW, curses.COLOR_BLACK),
+        "ground": (238, 233, curses.COLOR_BLACK, curses.COLOR_BLACK),
+        "gravel": (240, 234, curses.COLOR_WHITE, curses.COLOR_BLACK),
+        "tie": (94, 234, curses.COLOR_YELLOW, curses.COLOR_BLACK),
+        "rail": (250, 234, curses.COLOR_WHITE, curses.COLOR_BLACK),
+        "train0": (231, 161, curses.COLOR_WHITE, curses.COLOR_RED),
+        "side0": (231, 89, curses.COLOR_WHITE, curses.COLOR_RED),
+        "train1": (231, 31, curses.COLOR_WHITE, curses.COLOR_CYAN),
+        "side1": (231, 24, curses.COLOR_WHITE, curses.COLOR_BLUE),
+        "glass": (17, 153, curses.COLOR_BLUE, curses.COLOR_WHITE),
+        "lamp": (226, 161, curses.COLOR_YELLOW, curses.COLOR_RED),
+        "barrier": (231, 202, curses.COLOR_WHITE, curses.COLOR_RED),
+        "overhead": (16, 220, curses.COLOR_BLACK, curses.COLOR_YELLOW),
+        "post": (220, 234, curses.COLOR_YELLOW, curses.COLOR_BLACK),
+        "coin": (220, 234, curses.COLOR_YELLOW, curses.COLOR_BLACK),
+        "player": (51, 234, curses.COLOR_CYAN, curses.COLOR_BLACK),
+        "hud": (231, 16, curses.COLOR_WHITE, curses.COLOR_BLACK),
+        "hudcoin": (220, 16, curses.COLOR_YELLOW, curses.COLOR_BLACK),
+        "crash": (196, 16, curses.COLOR_RED, curses.COLOR_BLACK),
+    }
+    for i, (name, (f, b, f8, b8)) in enumerate(spec.items(), start=1):
+        try:
+            if rich:
+                curses.init_pair(i, f, b)
+            else:
+                curses.init_pair(i, f8, b8)
+            PAIRS[name] = curses.color_pair(i)
+        except curses.error:
+            PAIRS[name] = 0
+
+
+def attr(name):
+    return PAIRS.get(name, 0)
+
+
+class View:
+    def __init__(self, scr, rng):
+        self.scr = scr
+        self.rng = rng
+        self.layout()
+
+    def layout(self):
+        self.h, self.w = self.scr.getmaxyx()
+        self.horizon = max(2, self.h // 4)
+        self.bottom = self.h - 2
+        self.cx = self.w / 2.0
+        self.half = max(4.0, self.w * 0.47)
+        self.unit = max(1.0, (self.bottom - self.horizon) * 0.16)
+        # A skyline that wraps around.
+        self.city = []
+        x = 0
+        while x < self.w * 2:
+            bw = self.rng.randint(3, 8)
+            bh = self.rng.randint(1, max(1, self.horizon - 1))
+            lit = [self.rng.random() < 0.35 for _ in range(bw * bh)]
+            self.city.append((x, bw, bh, lit))
+            x += bw + self.rng.randint(0, 2)
+        self.stars = [
+            (self.rng.randrange(self.w * 2), self.rng.randrange(max(1, self.horizon - 1)))
+            for _ in range(max(1, self.w // 6))
+        ]
+
+    def put(self, y, x, s, a=0):
+        if y < 0 or y >= self.h or x >= self.w:
+            return
+        if x < 0:
+            s = s[-x:]
+            x = 0
+        if not s:
+            return
+        s = s[: self.w - x]
+        if y == self.h - 1 and x + len(s) >= self.w:
+            s = s[: self.w - x - 1]
+            if not s:
+                return
+        try:
+            self.scr.addstr(y, x, s, a)
+        except curses.error:
+            pass
+
+    def fill(self, y0, y1, x0, x1, ch, a):
+        x0, x1 = max(0, int(round(x0))), min(self.w, int(round(x1)))
+        if x1 <= x0:
+            return
+        for y in range(max(0, int(y0)), min(self.bottom + 1, int(y1) + 1)):
+            self.put(y, x0, ch * (x1 - x0), a)
+
+    def proj(self, z):
+        t = NEAR / max(z, 0.05)
+        return t, self.horizon + t * (self.bottom - self.horizon)
+
+    def lane_x(self, lane, t):
+        return self.cx + (lane - 1) * (2.0 / 3.0) * t * self.half
+
+    def draw(self, g):
+        self.scr.erase()
+        self.draw_sky(g)
+        self.draw_track(g)
+        drawn = sorted(g.objs, key=lambda o: -(o.z + o.length))
+        for o in drawn:
+            if o.z + o.length < NEAR - 0.6:
+                continue
+            if o.z < NEAR * 0.98 and o.kind != "train":
+                continue
+            getattr(self, "draw_" + o.kind)(o)
+        self.draw_player(g)
+        self.draw_hud(g)
+        self.scr.noutrefresh()
+        curses.doupdate()
+
+    def draw_sky(self, g):
+        for y in range(self.horizon):
+            self.put(y, 0, " " * self.w, attr("sky" if y < self.horizon // 2 else "sky2"))
+        drift = int(g.clock * 0.6)
+        for sx, sy in self.stars:
+            x = (sx - drift) % (self.w * 2)
+            if x < self.w and (sx + int(g.clock * 2)) % 11:
+                self.put(sy, x, ".", attr("star"))
+        span = self.w * 2
+        off = int(g.clock * 1.5)
+        for bx, bw, bh, lit in self.city:
+            x0 = (bx - off) % span
+            for row in range(bh):
+                y = self.horizon - 1 - row
+                for col in range(bw):
+                    x = (x0 + col) % span
+                    if x >= self.w:
+                        continue
+                    on = lit[row * bw + col]
+                    self.put(y, x, "▪" if on else " ", attr("window" if on else "city"))
+
+    def draw_track(self, g):
+        span = self.bottom - self.horizon
+        for y in range(self.horizon, self.bottom + 1):
+            t = max((y - self.horizon) / float(span), 0.02)
+            z = NEAR / t
+            z_far = NEAR / max((y - 0.5 - self.horizon) / float(span), 0.01)
+            half = t * self.half
+            # Gravel that moves toward the viewer: each world row of gravel
+            # keeps its own scatter.
+            band = int((z + g.scroll) * 2.0)
+            row = []
+            for x in range(self.w):
+                v = (x * 374761393 + band * 668265263) & 0xFFFFFFFF
+                v = ((v ^ (v >> 13)) * 1274126177) & 0xFFFFFFFF
+                row.append("." if (v >> 16) % 23 == 0 else " ")
+            self.put(y, 0, "".join(row), attr("gravel"))
+            l, r = self.cx - half, self.cx + half
+            # Sleepers, each about one row thick, on the near part of the
+            # track. Farther away they would fill every row.
+            if t > 0.22:
+                thick = 1.1 * z * z / span
+                if (z + g.scroll) % 1.6 < max(thick, z_far - z):
+                    self.fill(y, y, l, r, "═" if t > 0.45 else "─", attr("tie"))
+            # Rails: two per lane.
+            for lane in range(LANES):
+                lx = self.lane_x(lane, t)
+                for k in (-1, 1):
+                    rx = lx + k * 0.28 * (2.0 / 3.0) * half
+                    ch = "|" if abs(rx - self.cx) < half * 0.12 else ("/" if rx < self.cx else "\\")
+                    self.put(y, int(round(rx)), ch, attr("rail"))
+
+    def box(self, o, height, lift=0.0):
+        t, base = self.proj(o.z)
+        cx = self.lane_x(o.lane, t)
+        hw = 0.42 * (2.0 / 3.0) * t * self.half
+        top = base - (lift + height) * t * self.unit
+        bot = base - lift * t * self.unit
+        return t, cx - hw, cx + hw, top, bot
+
+    def draw_train(self, o):
+        side, front = "side%d" % o.style, "train%d" % o.style
+        # The body: slices from back to front, about a row apart on screen.
+        span = float(self.bottom - self.horizon)
+        z = o.z + o.length
+        front = max(o.z, NEAR * 0.75)
+        while True:
+            t, base = self.proj(z)
+            cx = self.lane_x(o.lane, t)
+            hw = 0.42 * (2.0 / 3.0) * t * self.half
+            top = base - TRAIN_H * t * self.unit
+            self.fill(top, base, cx - hw, cx + hw, " ", attr(side))
+            if z <= front:
+                break
+            z = max(front, z - max(0.03, 0.8 * z * z / span))
+        if o.z < NEAR * 0.6:
+            return
+        t, x0, x1, top, bot = self.box(o, TRAIN_H)
+        self.fill(top, bot, x0, x1, " ", attr(front))
+        hgt = bot - top
+        wid = x1 - x0
+        if hgt >= 3 and wid >= 5:
+            gy0, gy1 = top + hgt * 0.15, top + hgt * 0.45
+            self.fill(gy0, gy1, x0 + wid * 0.15, x1 - wid * 0.15, " ", attr("glass"))
+        if hgt >= 2 and wid >= 4:
+            ly = int(bot - max(1, hgt * 0.15))
+            self.put(ly, int(x0 + wid * 0.2), "●", attr("lamp") if o.style == 0 else attr(front))
+            self.put(ly, int(x1 - wid * 0.2) - 1, "●", attr("lamp") if o.style == 0 else attr(front))
+
+    def draw_barrier(self, o):
+        t, x0, x1, top, bot = self.box(o, BARRIER_H)
+        x0i, x1i = int(round(x0)), int(round(x1))
+        for y in range(max(0, int(top)), min(self.bottom, int(bot)) + 1):
+            s = "".join("▚" if (x + y) % 2 else "▞" for x in range(x0i, x1i))
+            self.put(y, x0i, s, attr("barrier"))
+
+    def draw_overhead(self, o):
+        t, x0, x1, top, bot = self.box(o, OVERHEAD_HIGH - OVERHEAD_LOW, OVERHEAD_LOW)
+        _, base = self.proj(o.z)
+        for y in range(int(bot), int(base) + 1):
+            self.put(y, int(round(x0)), "▌", attr("post"))
+            self.put(y, int(round(x1)) - 1, "▐", attr("post"))
+        self.fill(top, bot, x0, x1, "▬", attr("overhead"))
+
+    def draw_coin(self, o):
+        if o.taken:
+            return
+        t, base = self.proj(o.z)
+        x = int(round(self.lane_x(o.lane, t)))
+        y = int(round(base - 0.5 * t * self.unit))
+        self.put(y, x, "◉" if t > 0.3 else ("o" if t > 0.12 else "·"), attr("coin") | curses.A_BOLD)
+
+    def draw_player(self, g):
+        x = int(round(self.lane_x(g.px, 1.0)))
+        ground = self.bottom
+        lift = int(round(g.y * self.unit * 0.8))
+        a = attr("player") | curses.A_BOLD
+        if g.crashed:
+            frame = ["\\ | /", "- * -", "/ | \\"]
+            a = attr("crash") | curses.A_BOLD
+        elif g.rolling:
+            frame = ["(@)"]
+        elif g.jump_t >= 0:
+            frame = ["\\o/", " | ", "/ \\"]
+        else:
+            step = int(g.clock * 10) % 2
+            frame = [" o ", "/|\\", "/ \\" if step else " |\\"]
+        for i, row in enumerate(reversed(frame)):
+            self.put(ground - lift - i, x - len(row) // 2, row, a)
+        if lift > 0:
+            self.put(ground, x - 1, "___"[: 3], attr("gravel"))
+
+    def draw_hud(self, g):
+        y = self.h - 1
+        self.put(y, 0, " " * self.w, attr("hud"))
+        mode = "AUTO" if g.autopilot else "YOU"
+        left = " RAIL RUNNER  %06d  " % int(g.score)
+        self.put(y, 0, left, attr("hud") | curses.A_BOLD)
+        self.put(y, len(left), "◉ %d" % g.coins, attr("hudcoin") | curses.A_BOLD)
+        right = "%s  best %d  q quits " % (mode, g.best)
+        self.put(y, self.w - len(right) - 1, right, attr("hud"))
+        if g.crashed:
+            msg = " BONK! "
+            self.put(self.horizon + 1, int(self.cx) - len(msg) // 2, msg, attr("crash") | curses.A_BOLD | curses.A_REVERSE)
+
+
+# -- pixel drawing, for terminals with the kitty graphics protocol ----------
+
+CAM_H = 3.6  # camera height, in world units
+CLIP = 0.85  # nothing nearer than this is drawn, so passing trains stay beside the player
+
+
+def rgb(h):
+    return ((h >> 16) & 255, (h >> 8) & 255, h & 255)
+
+
+def mix(a, b, f):
+    if f <= 0:
+        return a
+    if f >= 1:
+        return b
+    return (
+        int(a[0] + (b[0] - a[0]) * f),
+        int(a[1] + (b[1] - a[1]) * f),
+        int(a[2] + (b[2] - a[2]) * f),
+    )
+
+
+def px(c):
+    return bytes(c)
+
+
+SKY_TOP = rgb(0x0B1030)
+SKY_LOW = rgb(0x4A3466)
+FOG = rgb(0x3E3050)
+CITY = rgb(0x1C1932)
+CITY_LIT = rgb(0xE8B86A)
+STAR = rgb(0xC8C8E8)
+MOON = rgb(0xF2E8C8)
+FIELD_A = rgb(0x24302A)
+FIELD_B = rgb(0x27342D)
+BED = rgb(0x3A3634)
+SLEEPER = rgb(0x584634)
+RAIL = rgb(0xA4AAB4)
+TRAINS = (
+    (rgb(0xC8384E), rgb(0x8A2236), rgb(0xE0566A)),  # front, side, roof
+    (rgb(0x2E86A8), rgb(0x1E5A74), rgb(0x48A4C4)),
+)
+GLASS = rgb(0x1A2440)
+GLASS_HI = rgb(0x5C7090)
+LAMP = rgb(0xFFF0A0)
+STRIPE_A = rgb(0xE85A2A)
+STRIPE_B = rgb(0xF2F0EA)
+POST = rgb(0x6A6A70)
+BAR_A = rgb(0xF2C230)
+BAR_B = rgb(0x2A2A2A)
+GOLD = rgb(0xF4C430)
+GOLD_HI = rgb(0xFFF2A8)
+SHADOW = rgb(0x221F1E)
+HOODIE = rgb(0x22B8C8)
+HOODIE_DK = rgb(0x178896)
+PANTS = rgb(0x2A3A68)
+SHOES = rgb(0xF0F0F0)
+HAIR = rgb(0x3A2418)
+SKIN = rgb(0xE0A880)
+BAG = rgb(0xF07A30)
+
+
+class Canvas:
+    def __init__(self, w, h, rng):
+        self.w, self.h = w, h
+        self.horizon = int(h * 0.34)
+        self.ground = h * 0.97
+        self.span = self.ground - self.horizon
+        self.unit = self.span / CAM_H
+        self.lane_w = w * 0.27
+        self.cx = w / 2.0
+        self.sky = self.make_sky(rng)
+        self.rows = None
+
+    # -- primitives -------------------------------------------------------
+
+    def span_fill(self, y, xa, xb, c):
+        if y < 0 or y >= self.h:
+            return
+        x0 = int(xa + 0.5)
+        x1 = int(xb + 0.5)
+        if x0 < 0:
+            x0 = 0
+        if x1 > self.w:
+            x1 = self.w
+        if x1 > x0:
+            self.rows[y][x0 * 3:x1 * 3] = c * (x1 - x0)
+
+    def rect(self, x0, y0, x1, y1, c):
+        c = px(c)
+        for y in range(max(0, int(y0 + 0.5)), min(self.h, int(y1 + 0.5))):
+            self.span_fill(y, x0, x1, c)
+
+    def poly(self, pts, c):
+        c = px(c)
+        ys = [p[1] for p in pts]
+        y0 = max(0, int(math.ceil(min(ys) - 0.5)))
+        y1 = min(self.h - 1, int(math.floor(max(ys) - 0.5)))
+        n = len(pts)
+        for y in range(y0, y1 + 1):
+            yc = y + 0.5
+            lo, hi = None, None
+            for i in range(n):
+                xa, ya = pts[i]
+                xb, yb = pts[(i + 1) % n]
+                if (ya <= yc < yb) or (yb <= yc < ya):
+                    x = xa + (yc - ya) * (xb - xa) / (yb - ya)
+                    lo = x if lo is None or x < lo else lo
+                    hi = x if hi is None or x > hi else hi
+            if lo is not None:
+                self.span_fill(y, lo, hi, c)
+
+    def ellipse(self, cx, cy, rx, ry, c):
+        if rx <= 0 or ry <= 0:
+            return
+        c = px(c)
+        for y in range(max(0, int(cy - ry)), min(self.h, int(cy + ry) + 1)):
+            dy = (y + 0.5 - cy) / ry
+            if -1 < dy < 1:
+                half = rx * math.sqrt(1 - dy * dy)
+                self.span_fill(y, cx - half, cx + half, c)
+
+    # -- projection -------------------------------------------------------
+
+    def t_of(self, z):
+        return NEAR / max(z, 0.05)
+
+    def y_at(self, t, height=0.0):
+        return self.horizon + t * self.unit * (CAM_H - height)
+
+    def lane_x(self, lane, t):
+        return self.cx + (lane - 1) * self.lane_w * t
+
+    def fog(self, z):
+        f = (z - 8.0) / (FAR - 8.0)
+        return 0.0 if f <= 0 else (0.85 if f >= 1 else 0.85 * f ** 1.3)
+
+    # -- scene ------------------------------------------------------------
+
+    def make_sky(self, rng):
+        rows = []
+        w, hz = self.w, self.horizon
+        for y in range(hz):
+            rows.append(bytearray(px(mix(SKY_TOP, SKY_LOW, (y / float(max(1, hz - 1))) ** 1.6)) * w))
+        self.rows = rows
+        for _ in range(w // 10):
+            x, y = rng.randrange(w), rng.randrange(max(1, int(hz * 0.6)))
+            self.span_fill(y, x, x + 1, px(mix(STAR, SKY_TOP, rng.random() * 0.6)))
+        self.ellipse(w * 0.78, hz * 0.28, hz * 0.09, hz * 0.09, MOON)
+        # The skyline: still, so it never pulls the eye.
+        x = 0
+        while x < w:
+            bw = rng.randint(max(4, w // 40), max(6, w // 14))
+            bh = rng.randint(int(hz * 0.12), int(hz * 0.55))
+            self.rect(x, hz - bh, x + bw, hz, CITY)
+            step = max(3, w // 90)
+            for wy in range(hz - bh + step, hz - step, step):
+                for wx in range(x + step // 2, x + bw - step // 2, step):
+                    if rng.random() < 0.22:
+                        self.rect(wx, wy, wx + max(1, step // 2), wy + max(1, step // 2), CITY_LIT)
+            x += bw + rng.randint(0, max(1, w // 60))
+        return [bytes(r) for r in rows]
+
+    def render(self, g):
+        self.rows = [bytearray(r) for r in self.sky]
+        self.draw_ground(g)
+        objs = sorted(g.objs, key=lambda o: -o.z)
+        for o in objs:
+            if o.z + o.length < CLIP:
+                continue
+            if o.kind != "train" and o.z < CLIP:
+                continue
+            getattr(self, "obj_" + o.kind)(o, g)
+        self.draw_player(g)
+        return b"".join(self.rows)
+
+    def draw_ground(self, g):
+        w = self.w
+        sc = g.scroll
+        for y in range(self.horizon, self.h):
+            t = (y + 0.5 - self.horizon) / self.span
+            z = NEAR / t
+            f = self.fog(z)
+            # Wide, soft bands beside the track; they fade with distance so
+            # far rows never shimmer.
+            near = max(0.0, 1.0 - z / 14.0)
+            band = mix(FIELD_A, FIELD_B, near) if int((z + sc) / 3.0) % 2 else FIELD_A
+            row = bytearray(px(mix(band, FOG, f)) * w)
+            self.rows.append(row)
+            half = 1.55 * self.lane_w * t
+            bed = mix(BED, FOG, f)
+            if near > 0 and (z + sc) % 1.4 < 0.32:
+                bed = mix(bed, mix(SLEEPER, FOG, f), min(1.0, near * 1.6))
+            self.span_fill(y, self.cx - half, self.cx + half, px(bed))
+            rail = px(mix(RAIL, FOG, f))
+            rw = max(1.0, 2.4 * t)
+            for lane in (0, 1, 2):
+                lx = self.lane_x(lane, t)
+                for k in (-0.27, 0.27):
+                    rx = lx + k * self.lane_w * t
+                    self.span_fill(y, rx - rw / 2, rx + rw / 2, rail)
+
+    def box(self, lane, z, height, lift=0.0, wide=0.42):
+        t = self.t_of(z)
+        cx = self.lane_x(lane, t)
+        hw = wide * self.lane_w * t
+        return t, cx - hw, cx + hw, self.y_at(t, lift + height), self.y_at(t, lift)
+
+    def obj_train(self, o, g):
+        front_c, side_c, roof_c = TRAINS[o.style]
+        zf = max(o.z, CLIP)
+        zb = o.z + o.length
+        ff, fb = self.fog(zf), self.fog(zb)
+        tf, l_f, r_f, top_f, bot_f = self.box(o.lane, zf, TRAIN_H)
+        tb, l_b, r_b, top_b, bot_b = self.box(o.lane, zb, TRAIN_H)
+        side = mix(side_c, FOG, (ff + fb) / 2)
+        if o.lane == 0:
+            self.poly([(r_f, top_f), (r_b, top_b), (r_b, bot_b), (r_f, bot_f)], side)
+        elif o.lane == 2:
+            self.poly([(l_f, top_f), (l_b, top_b), (l_b, bot_b), (l_f, bot_f)], side)
+        self.poly([(l_f, top_f), (r_f, top_f), (r_b, top_b), (l_b, top_b)], mix(roof_c, FOG, (ff + fb) / 2))
+        if o.z < CLIP:
+            # The front is past the clip: this is the cut through the body.
+            self.rect(l_f, top_f, r_f, bot_f, mix(side_c, FOG, ff))
+            return
+        self.rect(l_f, top_f, r_f, bot_f, mix(front_c, FOG, ff))
+        wdt, hgt = r_f - l_f, bot_f - top_f
+        gx0, gx1 = l_f + wdt * 0.14, r_f - wdt * 0.14
+        gy0, gy1 = top_f + hgt * 0.12, top_f + hgt * 0.42
+        self.rect(gx0, gy0, gx1, gy1, mix(GLASS, FOG, ff))
+        self.rect(gx0, gy0, gx0 + (gx1 - gx0) * 0.3, gy0 + (gy1 - gy0) * 0.25, mix(GLASS_HI, FOG, ff))
+        self.rect(l_f, top_f + hgt * 0.6, r_f, top_f + hgt * 0.66, mix(rgb(0xF2F0EA), FOG, ff))
+        lr = max(0.8, wdt * 0.07)
+        ly = top_f + hgt * 0.8
+        self.ellipse(l_f + wdt * 0.2, ly, lr, lr, mix(LAMP, FOG, ff))
+        self.ellipse(r_f - wdt * 0.2, ly, lr, lr, mix(LAMP, FOG, ff))
+
+    def obj_barrier(self, o, g):
+        f = self.fog(o.z)
+        t, x0, x1, top, bot = self.box(o.lane, o.z, BARRIER_H)
+        leg = max(1.0, (x1 - x0) * 0.06)
+        post = mix(POST, FOG, f)
+        self.rect(x0 + leg, top, x0 + 2 * leg, bot, post)
+        self.rect(x1 - 2 * leg, top, x1 - leg, bot, post)
+        board_bot = top + (bot - top) * 0.55
+        n = 6
+        for i in range(n):
+            c = STRIPE_A if i % 2 == 0 else STRIPE_B
+            self.rect(x0 + (x1 - x0) * i / n, top, x0 + (x1 - x0) * (i + 1) / n, board_bot, mix(c, FOG, f))
+
+    def obj_overhead(self, o, g):
+        f = self.fog(o.z)
+        t, x0, x1, top, bot = self.box(o.lane, o.z, OVERHEAD_HIGH - OVERHEAD_LOW, OVERHEAD_LOW, wide=0.46)
+        ground = self.y_at(t)
+        pw = max(1.0, (x1 - x0) * 0.07)
+        post = mix(POST, FOG, f)
+        self.rect(x0, top, x0 + pw, ground, post)
+        self.rect(x1 - pw, top, x1, ground, post)
+        n = 7
+        for i in range(n):
+            c = BAR_A if i % 2 == 0 else BAR_B
+            self.rect(x0 + (x1 - x0) * i / n, top, x0 + (x1 - x0) * (i + 1) / n, bot, mix(c, FOG, f))
+
+    def obj_coin(self, o, g):
+        if o.taken or o.z < NEAR * 0.9:
+            return
+        f = self.fog(o.z)
+        t = self.t_of(o.z)
+        x = self.lane_x(o.lane, t)
+        y = self.y_at(t, 0.55)
+        r = 0.2 * self.unit * t
+        spin = abs(math.cos(g.clock * 3.0 + o.z * 0.7))
+        self.ellipse(x, y, max(0.6, r * spin), r, mix(GOLD, FOG, f))
+        self.ellipse(x - r * spin * 0.3, y - r * 0.3, max(0.4, r * spin * 0.3), r * 0.3, mix(GOLD_HI, FOG, f))
+
+    def draw_player(self, g):
+        u = self.unit
+        x = self.lane_x(g.px, 1.0)
+        ground = self.ground
+        self.ellipse(x, ground, 0.32 * self.lane_w * (1.0 / (1.0 + g.y * 0.3)), u * 0.06, SHADOW)
+        base = ground - g.y * u
+        if g.crashed:
+            # Sit down, dazed.
+            self.ellipse(x, base - u * 0.3, u * 0.32, u * 0.3, HOODIE)
+            self.ellipse(x, base - u * 0.78, u * 0.17, u * 0.17, HAIR)
+            for i in range(3):
+                a = g.clock * 4 + i * 2.1
+                self.ellipse(x + math.cos(a) * u * 0.3, base - u * 1.05 + math.sin(a) * u * 0.06, u * 0.04, u * 0.04, GOLD_HI)
+            return
+        if g.rolling:
+            r = u * 0.36
+            self.ellipse(x, base - r, r, r, HOODIE)
+            a = g.roll_t * 14
+            self.ellipse(x + math.cos(a) * r * 0.5, base - r + math.sin(a) * r * 0.5, r * 0.28, r * 0.28, BAG)
+            return
+        swing = math.sin(g.clock * 13) if g.jump_t < 0 else 0.6
+        hip = base - u * 0.62
+        lw = u * 0.13
+        for side, ph in ((-1, swing), (1, -swing)):
+            hx = x + side * u * 0.11
+            fx = hx + ph * u * 0.05
+            fy = base - max(0.0, ph) * u * 0.12
+            self.poly([(hx - lw / 2, hip), (hx + lw / 2, hip), (fx + lw / 2, fy), (fx - lw / 2, fy)], PANTS)
+            self.rect(fx - lw * 0.65, fy - u * 0.07, fx + lw * 0.65, fy, SHOES)
+        top = base - u * 1.18
+        self.rect(x - u * 0.24, top, x + u * 0.24, hip + u * 0.04, HOODIE)
+        for side, ph in ((-1, -swing), (1, swing)):
+            ax = x + side * u * 0.28
+            self.poly([(ax - u * 0.06, top + u * 0.05), (ax + u * 0.06, top + u * 0.05),
+                       (ax + ph * u * 0.04 + u * 0.05, top + u * 0.42), (ax + ph * u * 0.04 - u * 0.05, top + u * 0.42)], HOODIE_DK)
+        self.rect(x - u * 0.15, top + u * 0.08, x + u * 0.15, top + u * 0.38, BAG)
+        self.ellipse(x, top - u * 0.14, u * 0.17, u * 0.18, HAIR)
+        self.rect(x - u * 0.06, top - u * 0.02, x + u * 0.06, top + u * 0.02, SKIN)
+
+
+def png_bytes(w, h, data):
+    raw = b"".join(b"\x00" + data[y * w * 3:(y + 1) * w * 3] for y in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+# -- the kitty graphics loop ------------------------------------------------
+
+
+class Tty:
+    """The terminal in raw mode, without curses."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.out = sys.stdout.fileno()
+        self.saved = termios.tcgetattr(self.fd)
+        self.pending = b""
+
+    def __enter__(self):
+        tty.setraw(self.fd)
+        self.write(b"\x1b[?1049h\x1b[?25l\x1b[2J")
+        return self
+
+    def __exit__(self, *exc):
+        self.write(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[0m\x1b[2J\x1b[?25h\x1b[?1049l")
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def write(self, data):
+        view = memoryview(data)
+        while view:
+            n = os.write(self.out, view)
+            view = view[n:]
+
+    def read(self, timeout=0.0):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return b""
+        return os.read(self.fd, 65536)
+
+    def ask(self, query, until, timeout=1.0):
+        """Write a query and collect the reply up to a marker."""
+        self.write(query)
+        buf = b""
+        end = time.monotonic() + timeout
+        while until not in buf and time.monotonic() < end:
+            buf += self.read(0.05)
+        return buf
+
+    def size(self):
+        rows, cols, xpix, ypix = struct.unpack(
+            "HHHH", fcntl.ioctl(self.out, termios.TIOCGWINSZ, b"\0" * 8))
+        return rows, cols, xpix, ypix
+
+
+def kitty_supported(t):
+    reply = t.ask(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c", b"c")
+    return b"_Gi=31;OK" in reply
+
+
+def cell_pixels(t):
+    rows, cols, xpix, ypix = t.size()
+    if xpix and ypix and cols and rows:
+        return xpix / float(cols), ypix / float(rows)
+    reply = t.ask(b"\x1b[16t", b"t")
+    m = re.search(rb"\x1b\[6;(\d+);(\d+)t", reply)
+    if m:
+        return float(m.group(2)), float(m.group(1))
+    return 8.0, 16.0
+
+
+KEYS = {
+    b"\x1b[D": "left", b"\x1bOD": "left", b"a": "left", b"h": "left",
+    b"\x1b[C": "right", b"\x1bOC": "right", b"d": "right", b"l": "right",
+    b"\x1b[A": "jump", b"\x1bOA": "jump", b"w": "jump", b"k": "jump", b" ": "jump",
+    b"\x1b[B": "roll", b"\x1bOB": "roll", b"s": "roll", b"j": "roll",
+    b"p": "pause", b"q": "quit", b"\x03": "quit",
+}
+
+
+def keys_in(buf):
+    out = []
+    i = 0
+    while i < len(buf):
+        for n in (3, 1):
+            k = buf[i:i + n]
+            if k in KEYS:
+                out.append(KEYS[k])
+                i += n
+                break
+        else:
+            i += 1
+    return out
+
+
+def hud(g, cols):
+    mode = "auto" if g.autopilot else "you"
+    left = " RAIL RUNNER  %06d  \x1b[38;5;220m● %d\x1b[38;5;252m" % (int(g.score), g.coins)
+    right = "%s · best %d · q quits " % (mode, g.best)
+    plain = len(" RAIL RUNNER  %06d  ● %d" % (int(g.score), g.coins))
+    pad = max(1, cols - plain - len(right))
+    line = left + " " * pad + right
+    if g.crashed:
+        line = " \x1b[1;38;5;210mBONK!\x1b[22;38;5;252m" + line[6:]
+    return "\x1b[48;5;234;38;5;252m" + line + "\x1b[0m"
+
+
+def graphics(seed, fps):
+    rng = random.Random(seed)
+    g = Game(rng)
+    with Tty() as t:
+        if not kitty_supported(t):
+            return False
+        cw, ch = cell_pixels(t)
+        state = {"resize": True}
+        signal.signal(signal.SIGWINCH, lambda *_: state.update(resize=True))
+        canvas = None
+        image = 1
+        frame = 1.0 / fps
+        last = time.monotonic()
+        paused = False
+        while True:
+            if state["resize"]:
+                state["resize"] = False
+                rows, cols, _, _ = t.size()
+                img_rows = max(1, rows - 1)
+                area_w, area_h = cols * cw, img_rows * ch
+                w = int(max(120, min(480, area_w / 2)))
+                h = int(max(60, min(400, w * area_h / max(1.0, area_w))))
+                canvas = Canvas(w, h, random.Random(seed or 7))
+                t.write(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J")
+            for k in keys_in(t.read(0)):
+                if k == "quit":
+                    return True
+                if k == "pause":
+                    paused = not paused
+                    continue
+                g.manual()
+                if k == "left":
+                    g.move(-1)
+                elif k == "right":
+                    g.move(1)
+                elif k == "jump":
+                    g.jump()
+                elif k == "roll":
+                    g.roll()
+            now = time.monotonic()
+            dt = min(now - last, 0.1)
+            last = now
+            if not paused:
+                g.step(dt)
+            data = base64.standard_b64encode(zlib.compress(canvas.render(g), 1))
+            prev, image = image, 3 - image
+            out = [b"\x1b[?2026h\x1b[H"]
+            for i in range(0, len(data), 4096):
+                more = 1 if i + 4096 < len(data) else 0
+                if i == 0:
+                    head = "a=T,f=24,o=z,s=%d,v=%d,i=%d,p=1,c=%d,r=%d,q=2,C=1,m=%d" % (
+                        canvas.w, canvas.h, image, cols, img_rows, more)
+                else:
+                    head = "m=%d" % more
+                out.append(b"\x1b_G" + head.encode() + b";" + data[i:i + 4096] + b"\x1b\\")
+            out.append(b"\x1b_Ga=d,d=I,i=%d,q=2\x1b\\" % prev)
+            out.append(("\x1b[%d;1H" % rows).encode() + hud(g, cols).encode())
+            out.append(b"\x1b[?2026l")
+            t.write(b"".join(out))
+            spare = frame - (time.monotonic() - now)
+            if spare > 0:
+                time.sleep(spare)
+
+
+def play(scr, seed):
+    curses.curs_set(0)
+    scr.nodelay(True)
+    scr.keypad(True)
+    init_colors()
+    rng = random.Random(seed)
+    g = Game(rng)
+    v = View(scr, rng)
+    frame = 1.0 / 30
+    last = time.monotonic()
+    paused = False
+    keys_left = (curses.KEY_LEFT, ord("a"), ord("h"))
+    keys_right = (curses.KEY_RIGHT, ord("d"), ord("l"))
+    keys_jump = (curses.KEY_UP, ord("w"), ord("k"), ord(" "))
+    keys_roll = (curses.KEY_DOWN, ord("s"), ord("j"))
+    while True:
+        while True:
+            k = scr.getch()
+            if k == -1:
+                break
+            if k in (ord("q"), 27):
+                return
+            if k == curses.KEY_RESIZE:
+                v.layout()
+            elif k == ord("p"):
+                paused = not paused
+            elif k in keys_left:
+                g.manual(); g.move(-1)
+            elif k in keys_right:
+                g.manual(); g.move(1)
+            elif k in keys_jump:
+                g.manual(); g.jump()
+            elif k in keys_roll:
+                g.manual(); g.roll()
+        if (v.h, v.w) != scr.getmaxyx():
+            v.layout()
+        now = time.monotonic()
+        dt = min(now - last, 0.1)
+        last = now
+        if not paused:
+            g.step(dt)
+        if v.h >= 8 and v.w >= 16:
+            v.draw(g)
+        else:
+            scr.erase()
+            v.put(0, 0, "too small")
+            scr.refresh()
+        spare = frame - (time.monotonic() - now)
+        if spare > 0:
+            time.sleep(spare)
+
+
+def selftest(seconds, seed):
+    g = Game(random.Random(seed))
+    dt = 1.0 / 30
+    steps = int(seconds / dt)
+    for _ in range(steps):
+        g.step(dt)
+    print("score %d, coins %d, crashes %d, speed %.1f" % (g.score, g.coins, g.crashes, g.speed))
+    return 0 if g.crashes == 0 else 1
+
+
+def snapshot(path, seconds, seed, w, h):
+    g = Game(random.Random(seed))
+    for _ in range(int(seconds * 30)):
+        g.step(1.0 / 30)
+    c = Canvas(w, h, random.Random(seed))
+    with open(path, "wb") as f:
+        f.write(png_bytes(w, h, c.render(g)))
+
+
+def bench(frames, w, h):
+    g = Game(random.Random(1))
+    c = Canvas(w, h, random.Random(1))
+    for _ in range(300):
+        g.step(1.0 / 30)
+    start = time.monotonic()
+    size = 0
+    for _ in range(frames):
+        g.step(1.0 / 30)
+        size += len(base64.standard_b64encode(zlib.compress(c.render(g), 1)))
+    took = time.monotonic() - start
+    print("%.1f ms a frame, %.1f KiB a frame" % (took * 1000 / frames, size / 1024.0 / frames))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="A three-lane runner that plays itself.")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--mode", choices=("auto", "graphics", "text"), default="auto",
+                    help="graphics needs the kitty graphics protocol; auto falls back to text")
+    ap.add_argument("--fps", type=float, default=30.0)
+    ap.add_argument("--selftest", type=float, metavar="SECONDS")
+    ap.add_argument("--snapshot", metavar="PNG")
+    ap.add_argument("--at", type=float, default=20.0, help="game seconds before --snapshot")
+    ap.add_argument("--bench", type=int, metavar="FRAMES")
+    ap.add_argument("--size", default="384x288", help="pixel size for --snapshot and --bench")
+    args = ap.parse_args()
+    seed = args.seed if args.seed is not None else 1
+    w, h = (int(v) for v in args.size.split("x"))
+    if args.selftest:
+        return selftest(args.selftest, seed)
+    if args.snapshot:
+        snapshot(args.snapshot, args.at, seed, w, h)
+        return 0
+    if args.bench:
+        bench(args.bench, w, h)
+        return 0
+    locale.setlocale(locale.LC_ALL, "")
+    try:
+        if args.mode != "text" and graphics(args.seed, args.fps):
+            return 0
+        if args.mode == "graphics":
+            print("this terminal does not support the kitty graphics protocol", file=sys.stderr)
+            return 1
+        curses.wrapper(play, args.seed)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
