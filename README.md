@@ -40,6 +40,20 @@ rexsurfer listens for two terminal escape sequences:
 [Claude Code](https://claude.com/claude-code) reports OSC 7501 by itself.
 No setup is necessary: the game opens while Claude Code works, and closes when it is done or asks for permission.
 
+#### Cargo
+
+Cargo can send OSC 9;4, but it does so only in the terminals that it knows.
+Rex is not one of them yet, so tell Cargo to send it.
+Add this to `~/.cargo/config.toml`:
+
+```toml
+[term]
+progress.term-integration = true
+```
+
+Or set `CARGO_TERM_PROGRESS_TERM_INTEGRATION=true` in your shell.
+A build must take longer than `delay`, 3 seconds by default, before the game opens.
+
 ## Requirements
 
 - Rex.
