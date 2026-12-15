@@ -50,12 +50,21 @@ M.defaults = {
   category = "Surfer",
   -- Open the pane only when an app is attached to the session.
   require_app = true,
+  -- Let the game play its "you win" finale before the pane closes. Only the
+  -- game has one, so this is ignored when command or video is set.
+  finale = true,
+  -- Seconds to wait for the finale before closing the pane anyway.
+  finale_timeout = 8,
 }
+
+-- The game plays its finale when this is typed into its pane.
+M.FINALE_TOKEN = "\29rexsurfer:win\29"
 
 local OPTIONS = {}
 for _, k in ipairs({
   "command", "video", "runner", "mpv", "ratio", "delay", "linger",
   "label", "apps", "progress", "state_dir", "category", "require_app",
+  "finale", "finale_timeout",
 }) do
   OPTIONS[k] = true
 end
@@ -245,8 +254,14 @@ end
 
 -- Opens the pane on the left of a block. Returns the new block's ID, or nil
 -- and an error message.
+local opens = 0
+
 function M.open(cfg, session_id, anchor_id)
+  opens = opens + 1
   local r, err = rex.call("session.new_split", {
+    -- Rex may retry a slow call. The key makes a retry return the first
+    -- pane rather than make another.
+    idempotency_key = string.format("rexsurfer:%s:%d:%d", tostring(anchor_id), os.time(), opens),
     session_id = session_id,
     anchor_id = anchor_id,
     direction = "horizontal",
@@ -273,6 +288,21 @@ end
 
 function M.close(session_id, block_id)
   return rex.call("block.close", { session_id = session_id, block_id = block_id })
+end
+
+-- Returns whether the pane runs the game, which has a finale.
+function M.has_finale(cfg)
+  return cfg.finale and not cfg.command and not cfg.video
+end
+
+-- Asks the game in a pane to play its finale and exit.
+function M.finish(session_id, block_id)
+  return rex.call("block.method", {
+    session_id = session_id,
+    block_id = block_id,
+    method = "write",
+    args = { data = M.FINALE_TOKEN },
+  })
 end
 
 ---------------------------------------------------------------------------
@@ -380,6 +410,8 @@ function M.watch(opts)
   local panes = {}
   -- surfer block ID -> busy block ID
   local owner_of = {}
+  -- surfer block ID -> busy block ID, for panes playing their finale
+  local finishing = {}
 
   local function log(...)
     if rex.log then
@@ -409,18 +441,49 @@ function M.watch(opts)
     end
     local t = tracker.blocks[block_id]
     local surfer = p.surfer
+    local session_id = t and t.session_id
     p.surfer = nil
     owner_of[surfer] = nil
-    local _, err = M.close(t and t.session_id, surfer)
+    if M.has_finale(cfg) and M.finish(session_id, surfer) then
+      -- The game exits after its finale, which closes the pane. Close it
+      -- anyway if that takes too long.
+      finishing[surfer] = block_id
+      p.finishing = surfer
+      rex.after(cfg.finale_timeout, function()
+        if finishing[surfer] then
+          M.close(session_id, surfer)
+        end
+      end)
+      return
+    end
+    local _, err = M.close(session_id, surfer)
     if err then
       log("rexsurfer: cannot close " .. surfer .. ": " .. tostring(err))
     end
   end
 
+  -- Opens the pane if the block is visible. Returns false when it isn't.
+  local function open_checked(block_id, session_id)
+    local view = rex.session.view({ session_id = session_id })
+    if not view or not M.visible(view, block_id) then
+      return false
+    end
+    if cfg.require_app then
+      local clients = rex.session.list_clients({ session_id = session_id })
+      if not M.watched(clients) then
+        return false
+      end
+    end
+    return M.open(cfg, session_id, block_id)
+  end
+
   local function try_open(block_id)
     local p = pane(block_id)
     local t = tracker.blocks[block_id]
-    if p.surfer or p.dismissed or not t or not tracker:busy(block_id) then
+    -- A call to Rex lets other handlers run while it waits, so mark the
+    -- pane as opening before the first call.
+    if p.surfer or p.opening or p.finishing or p.dismissed or not t
+      or not tracker:busy(block_id) then
       return
     end
     if p.timer and p.timer:active() then
@@ -429,17 +492,19 @@ function M.watch(opts)
     if M.paused(cfg) then
       return
     end
-    local view = rex.session.view({ session_id = t.session_id })
-    if not view or not M.visible(view, block_id) then
+    p.opening = true
+    local id, err = open_checked(block_id, t.session_id)
+    p.opening = false
+    if id == false then
       return
     end
-    if cfg.require_app then
-      local clients = rex.session.list_clients({ session_id = t.session_id })
-      if not M.watched(clients) then
-        return
+    if not tracker:busy(block_id) or panes[block_id] ~= p then
+      -- It stopped being busy, or closed, while the pane opened.
+      if id then
+        M.close(t.session_id, id)
       end
+      return
     end
-    local id, err = M.open(cfg, t.session_id, block_id)
     if not id then
       log("rexsurfer: cannot open the pane: " .. tostring(err))
       p.dismissed = true
@@ -526,6 +591,18 @@ function M.watch(opts)
 
   rex.on("block_closed", function(_, ev)
     local id = ev.block_id
+    if finishing[id] then
+      -- A finale ended. If the program got busy again meanwhile, open a
+      -- new pane.
+      local busy = finishing[id]
+      finishing[id] = nil
+      local p = panes[busy]
+      if p then
+        p.finishing = nil
+        update(busy)
+      end
+      return
+    end
     local owner = owner_of[id]
     if owner then
       -- Someone closed the pane. Leave it closed until the program stops
