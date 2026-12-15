@@ -1,16 +1,66 @@
 # rexsurfer
 
-Something to watch while your terminal works.
+Your build takes 40 seconds.
+Your agent thinks for two minutes.
+Do not watch a spinner.
+Watch a runner.
 
 rexsurfer is a plugin for [Rex](https://www.superlogical.com/rex), the terminal multiplexer.
-When a program in a pane is busy, rexsurfer splits the pane and opens a small game on the left.
-When the program is done, the game plays a short "you win" sequence and closes.
-
-The game is **Rail Runner**, a three-lane runner that plays itself.
-It draws real pixels with the kitty graphics protocol, so the motion is smooth.
-Each run picks a new world, course, runner, and finale.
+When a program in a pane is busy, a small game opens next to it.
+When the program is done, the game celebrates and closes.
+You do nothing.
 
 ![Five worlds and the title card of Rail Runner](docs/worlds.png)
+
+## Why you will like it
+
+- **No setup with Claude Code.**
+  Claude Code reports when it works.
+  The game opens while Claude Code works, and closes when it is done or needs your permission.
+- **It works with your build tools too.**
+  Cargo and many other tools send a progress sequence, and rexsurfer sees it.
+- **It plays itself.**
+  You can watch, or press a key to play.
+  When you stop, the autopilot plays again.
+- **It does not take your keys.**
+  The game opens without the focus.
+  Your keys still go to your program.
+- **It tells you that the work is done.**
+  A "you win" finale with confetti, fireworks, or a coin fountain plays for about 4 seconds.
+  When you see it, look back at your program.
+- **It closes by itself.**
+  No pane stays open after the work.
+- **It is new each time.**
+  Five worlds, five courses, a new runner, and a new finale for each run.
+- **It is real pixels.**
+  The game draws with the kitty graphics protocol at 30 frames a second, not with blocks of text.
+- **It is gentle on the eyes.**
+  No screen shake, no flashes, and a horizon that does not move.
+- **It needs only Python 3.**
+  The game uses only the standard library.
+  There is nothing to compile and nothing to install from a package index.
+
+![Four finales: confetti, a coin fountain, and fireworks](docs/finale.png)
+
+## Quick start
+
+```sh
+git clone https://github.com/grahamc/rex-subway-surfer
+cd rex-subway-surfer
+rex do "$PWD/lua/rexsurfer-watch.lua" --all
+```
+
+Keep that tab open.
+In a different tab, start Claude Code, or run this:
+
+```sh
+printf '\e]7501;state=working\e\\'; sleep 10; printf '\e]7501;state=done\e\\'
+```
+
+After 3 seconds, the game opens.
+After 10 seconds, it plays its finale and closes.
+
+For the palette actions and the options, see [Install](#install) and [Configure](#configure).
 
 ## How it works
 
@@ -23,8 +73,6 @@ Each run picks a new world, course, runner, and finale.
    The game plays its finale for about 4 seconds, then exits, and its pane closes.
 
 If you close the game pane yourself, rexsurfer does not open it again until the program stops being busy.
-
-![Four finales: confetti, a coin fountain, and fireworks](docs/finale.png)
 
 ### What counts as busy
 
